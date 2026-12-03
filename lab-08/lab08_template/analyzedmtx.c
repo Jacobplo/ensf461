@@ -23,6 +23,7 @@
 #define MAX_MESSAGE_LENGTH 8000
 
 // Data structure to store filename/message
+// You may wish to modify this for your solution
 typedef struct {
     char filename[MAX_FNAME_LENGTH];
     char message[MAX_MESSAGE_LENGTH];
