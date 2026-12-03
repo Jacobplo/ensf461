@@ -23,18 +23,18 @@
 #define MAX_MESSAGE_LENGTH 8000
 
 // Data structure to store filename/message
-// You may wish to modify this for your solution
 typedef struct {
     char filename[MAX_FNAME_LENGTH];
     char message[MAX_MESSAGE_LENGTH];
     int claimed;   // Protected by the named semaphore
 } filedata;
 
-// FD for shared memory object
+// FD and pointer for the shared memory object
 int sharedfd = -1;
 char* sharedmem = NULL;
 int numfiles = 0;
 
+// Use unique names so separate runs cannot interfere with one another.
 static char shm_name[64];
 static char sem_name[64];
 static size_t shared_size;
@@ -75,34 +75,71 @@ int generate_file_list(char* path) {
             numfiles++;
         }
     }
-    
-    // Then, create a shared memory objects, resize it to store the file list,
-    // mmap it, and fill in the file list
-    sharedfd = shm_open("filelist", O_CREAT | O_RDWR, 0666);
+
+    // Then, create a shared memory object, resize it to store the file list,
+    // mmap it, and fill in the file list.
+    // Allocate at least one slot so an empty directory is also supported.
+    shared_size = sizeof(filedata) * (size_t)(numfiles == 0 ? 1 : numfiles);
+    snprintf(shm_name, sizeof(shm_name), "/filelist_%ld", (long)getpid());
+    sharedfd = shm_open(shm_name, O_CREAT | O_EXCL | O_RDWR, 0600);
     if (sharedfd < 0) {
         perror("shm_open");
-        return -1;
+        closedir(dir);
+        return FALSE;
     }
-    if (ftruncate(sharedfd, sizeof(filedata) * numfiles) < 0) {
+    if (ftruncate(sharedfd, (off_t)shared_size) < 0) {
         perror("ftruncate");
-        return FALSE;
+        goto fail;
     }
-    sharedmem = mmap(NULL, sizeof(filedata) * numfiles, PROT_READ | PROT_WRITE, MAP_SHARED, sharedfd, 0);
+    sharedmem = mmap(NULL, shared_size, PROT_READ | PROT_WRITE,
+                     MAP_SHARED, sharedfd, 0);
     if (sharedmem == MAP_FAILED) {
+        sharedmem = NULL;
         perror("mmap");
-        return FALSE;
+        goto fail;
     }
 
-    //Copy over the files into the sharedmem array
-
+    // Copy over the files into the sharedmem array.
+    filedata* filelist = (filedata*)sharedmem;
+    rewinddir(dir);
+    int i = 0;
+    while ((ent = readdir(dir)) != NULL) {
+        if (!is_png(ent->d_name)) {
+            continue;
+        }
+        if (i >= numfiles) {
+            fprintf(stderr, "Input directory changed during enumeration\n");
+            goto fail;
+        }
+        int n = snprintf(filelist[i].filename, MAX_FNAME_LENGTH, "%s%s%s",
+                         path, path[strlen(path) - 1] == '/' ? "" : "/",
+                         ent->d_name);
+        if (n < 0 || n >= MAX_FNAME_LENGTH) {
+            fprintf(stderr, "File path too long: %s/%s\n", path, ent->d_name);
+            goto fail;
+        }
+        filelist[i].message[0] = '\0';
+        filelist[i].claimed = FALSE;
+        i++;
+    }
+    if (i != numfiles) {
+        fprintf(stderr, "Input directory changed during enumeration\n");
+        goto fail;
+    }
+    closedir(dir);
     return TRUE;
+
+fail:
+    closedir(dir);
+    cleanup_shared_memory();
+    return FALSE;
 }
 
 // Keep track whether MagickWand was initialized
 int initialized = 0;
 
 // Initialize MagickWand
-void initdmtx() {
+void initdmtx(void) {
     if (initialized) {
         return;
     }
@@ -111,7 +148,7 @@ void initdmtx() {
 }
 
 // Close MagickWand
-void closedmtx() {
+void closedmtx(void) {
     if (!initialized) {
         return;
     }
@@ -119,108 +156,284 @@ void closedmtx() {
     initialized = FALSE;
 }
 
-//Process an individual dtmx file and return the encoded message as a string
+// Process an individual dmtx file and return the encoded message as a string.
+// The caller must free the returned string.
 char* scandmtx(char* filepath) {
-    //These variables have the same name as the source dmtxread.c file
-    //Hint: You'll need to implement the code to use all of these variables  
+    // These variables have the same purpose as in dmtxread.c.
     int width, height;
-    unsigned char* pxl;
+    unsigned char* pxl = NULL;
     MagickBooleanType success;
-    DmtxImage* img;
-    DmtxDecode* dec;
-    DmtxRegion* reg;
-    DmtxMessage* msg;
+    DmtxImage* img = NULL;
+    DmtxDecode* dec = NULL;
+    DmtxRegion* reg = NULL;
+    DmtxMessage* msg = NULL;
     char* result = NULL;
     MagickWand* wand;
 
     if (!initialized) {
         initdmtx();
-        initialized = 1;
     }
-
     wand = NewMagickWand();
-
+    if (wand == NULL) {
+        return NULL;
+    }
     if (MagickReadImage(wand, filepath) == MagickFalse) {
-        DestroyMagickWand(wand);
-        return NULL;
+        goto done;
     }
 
-    width = MagickGetImageWidth(wand);
-    height = MagickGetImageHeight(wand);
-    pxl = (unsigned char *)malloc(3 * width * height * sizeof(unsigned char));
-    
-    success = MagickExportImagePixels(wand, 0, 0, width, height, "RGB", CharPixel, pxl);
-    if ( success == MagickFalse ) {
-        DestroyMagickWand(wand);
-        return NULL;
+    size_t w = MagickGetImageWidth(wand);
+    size_t h = MagickGetImageHeight(wand);
+    if (w == 0 || h == 0 || w > INT_MAX || h > INT_MAX ||
+        w > SIZE_MAX / 3 / h) {
+        goto done;
+    }
+    width = (int)w;
+    height = (int)h;
+    pxl = malloc(3 * w * h);
+    if (pxl == NULL) {
+        goto done;
     }
 
+    success = MagickExportImagePixels(wand, 0, 0, width, height,
+                                      "RGB", CharPixel, pxl);
+    if (success == MagickFalse) {
+        goto done;
+    }
     img = dmtxImageCreate(pxl, width, height, DmtxPack24bppRGB);
     if (img == NULL) {
-        DestroyMagickWand(wand);
-        return NULL;
+        goto done;
     }
 
-    //Look at dmtxread.c to implement the rest of the dmtx decoding process
-    
-    dmtxImageDestroy(&img);
-    DestroyMagickWand(wand);
+    // Create a decoder, find the Data Matrix region, and decode its message.
+    dec = dmtxDecodeCreate(img, 1);
+    if (dec == NULL) {
+        goto done;
+    }
+    reg = dmtxRegionFindNext(dec, NULL);
+    if (reg == NULL) {
+        goto done;
+    }
+    msg = dmtxDecodeMatrixRegion(dec, reg, DmtxUndefined);
+    if (msg == NULL) {
+        goto done;
+    }
 
+    // Copy the decoded bytes before destroying the libdmtx message.
+    size_t len = (size_t)msg->outputIdx;
+    result = malloc(len + 1);
+    if (result != NULL) {
+        memcpy(result, msg->output, len);
+        result[len] = '\0';
+    }
+
+    // Release resources on both success and failure.
+done:
+    if (msg != NULL) dmtxMessageDestroy(&msg);
+    if (reg != NULL) dmtxRegionDestroy(&reg);
+    if (dec != NULL) dmtxDecodeDestroy(&dec);
+    if (img != NULL) dmtxImageDestroy(&img);
+    free(pxl);
+    DestroyMagickWand(wand);
     return result;
 }
 
-//Code for your Sequential Implementation 
-void generate_dmtx_seq() {
-    filedata* filelist = (filedata*)sharedmem;
+// Decode one file and store its message in the same shared filedata entry.
+static int process_file(filedata* entry) {
+    char* message = scandmtx(entry->filename);
+    if (message == NULL) {
+        fprintf(stderr, "Could not decode %s\n", entry->filename);
+        return FALSE;
+    }
 
-    for ( int i = 0; i < numfiles; i++) {
-        // Get and save the message from each of the files in the dtmx folder 
-    } 
-
-    closedmtx();
+    size_t len = strlen(message);
+    // The output writer will add exactly one newline per decoded message.
+    while (len > 0 && (message[len - 1] == '\n' || message[len - 1] == '\r')) {
+        message[--len] = '\0';
+    }
+    if (len >= MAX_MESSAGE_LENGTH) {
+        fprintf(stderr, "Decoded message too long: %s\n", entry->filename);
+        free(message);
+        return FALSE;
+    }
+    memcpy(entry->message, message, len + 1);
+    free(message);
+    return TRUE;
 }
 
-//Code for your Parallel Implementation
-void generate_dmtx_par() {
+// Code for the Sequential Implementation
+int generate_dmtx_seq(void) {
     filedata* filelist = (filedata*)sharedmem;
+    int ok = TRUE;
+    for (int i = 0; i < numfiles; i++) {
+        // Get and save the message from each of the files in the dmtx folder.
+        if (!process_file(&filelist[i])) {
+            ok = FALSE;
+        }
+    }
+    closedmtx();
+    return ok;
+}
 
-    //Implement your parallel code solution here!
+// Each child reopens and maps the shared memory and opens the named semaphore.
+static int child_worker(sem_t* parent_sem) {
+    // Discard the inherited handles before explicitly reopening them.
+    munmap(sharedmem, shared_size);
+    close(sharedfd);
+    sem_close(parent_sem);
+
+    int fd = shm_open(shm_name, O_RDWR, 0);
+    if (fd < 0) {
+        perror("child shm_open");
+        return FALSE;
+    }
+    filedata* filelist = mmap(NULL, shared_size, PROT_READ | PROT_WRITE,
+                              MAP_SHARED, fd, 0);
+    close(fd);
+    if (filelist == MAP_FAILED) {
+        perror("child mmap");
+        return FALSE;
+    }
+    sem_t* sem = sem_open(sem_name, 0);
+    if (sem == SEM_FAILED) {
+        perror("child sem_open");
+        munmap(filelist, shared_size);
+        return FALSE;
+    }
+
+    int ok = TRUE;
+    for (int i = 0; i < numfiles; i++) {
+        // Only one process at a time may check and claim an entry.
+        int rc;
+        do {
+            rc = sem_wait(sem);
+        } while (rc == -1 && errno == EINTR);
+        if (rc == -1) {
+            perror("sem_wait");
+            ok = FALSE;
+            break;
+        }
+
+        int mine = !filelist[i].claimed;
+        if (mine) {
+            filelist[i].claimed = TRUE;
+        }
+        if (sem_post(sem) == -1) {
+            perror("sem_post");
+            ok = FALSE;
+            break;
+        }
+
+        // Decode outside the critical section: other children can work at
+        // the same time. Only the claiming child writes this message slot.
+        if (mine && !process_file(&filelist[i])) {
+            ok = FALSE;
+        }
+    }
 
     closedmtx();
+    sem_close(sem);
+    munmap(filelist, shared_size);
+    return ok;
+}
+
+// Code for the Parallel Implementation
+int generate_dmtx_par(int numprocesses) {
+    snprintf(sem_name, sizeof(sem_name), "/dmtx_sem_%ld", (long)getpid());
+    sem_t* sem = sem_open(sem_name, O_CREAT | O_EXCL, 0600, 1);
+    if (sem == SEM_FAILED) {
+        perror("sem_open");
+        return FALSE;
+    }
+
+    int started = 0;
+    int ok = TRUE;
+    for (int i = 0; i < numprocesses; i++) {
+        pid_t pid = fork();
+        if (pid == -1) {
+            perror("fork");
+            ok = FALSE;
+            break;
+        }
+        if (pid == 0) {
+            int success = child_worker(sem);
+            _exit(success ? EXIT_SUCCESS : EXIT_FAILURE);
+        }
+        started++;
+    }
+
+    // The parent waits until all children finish before saving the results.
+    for (int i = 0; i < started; i++) {
+        int status;
+        pid_t pid;
+        do {
+            pid = waitpid(-1, &status, 0);
+        } while (pid == -1 && errno == EINTR);
+        if (pid == -1) {
+            perror("waitpid");
+            ok = FALSE;
+            break;
+        }
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != EXIT_SUCCESS) {
+            ok = FALSE;
+        }
+    }
+
+    sem_close(sem);
+    sem_unlink(sem_name);
+    closedmtx();
+    return ok;
 }
 
 int main(int argc, char** argv) {
-    if ( argc != 4 ) {
+    if (argc != 4) {
         printf("Usage: %s <#processes> <folder> <output file>\n", argv[0]);
-        return 1;
+        return EXIT_FAILURE;
     }
 
-    int numprocesses = atoi(argv[1]);
+    char* end;
+    errno = 0;
+    long count = strtol(argv[1], &end, 10);
+    if (errno != 0 || end == argv[1] || *end != '\0' ||
+        count < 0 || count > INT_MAX) {
+        fprintf(stderr, "Number of processes must be a nonnegative integer\n");
+        return EXIT_FAILURE;
+    }
+    int numprocesses = (int)count;
 
-    // Build list of DMTX files in the directory
-    // Note, any PNG file will be considered a DMTX code
- 
-    int result = generate_file_list(argv[2]);
-    if ( result == FALSE )
-        return -1;
-    
-    if ( numprocesses == 0 )
-        generate_dmtx_seq();
+    // Build list of DMTX files in the directory.
+    // Note, any PNG file will be considered a DMTX code.
+    if (!generate_file_list(argv[2])) {
+        return EXIT_FAILURE;
+    }
 
-    // Write the results to the output file
+    int result;
+    if (numprocesses == 0) {
+        result = generate_dmtx_seq();
+    } else {
+        result = generate_dmtx_par(numprocesses);
+    }
+    if (!result) {
+        cleanup_shared_memory();
+        return EXIT_FAILURE;
+    }
+
+    // Write the results to the output file, one decoded message per line.
     FILE* fp = fopen(argv[3], "w");
     if (fp == NULL) {
         perror("fopen");
-        return -1;
+        cleanup_shared_memory();
+        return EXIT_FAILURE;
     }
     filedata* filelist = (filedata*)sharedmem;
-    for ( int i = 0; i < numfiles; i++ ) {
-        fprintf(fp, "%s", filelist[i].message);
+    for (int i = 0; i < numfiles; i++) {
+        if (fprintf(fp, "%s\n", filelist[i].message) < 0) {
+            result = FALSE;
+            break;
+        }
     }
-    fclose(fp);
-
-    munmap(sharedmem, sizeof(filedata) * numfiles);
-    shm_unlink("filelist");
-    
-    return 0;
+    if (fclose(fp) == EOF) {
+        result = FALSE;
+    }
+    cleanup_shared_memory();
+    return result ? EXIT_SUCCESS : EXIT_FAILURE;
 }
